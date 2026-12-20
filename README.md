@@ -19,12 +19,16 @@ Estudio interactivo MIDI para terminales (**Kitty** / **macOS**) diseñado para 
 | :--- | :--- |
 | `1` / `2` / `3` / `4` / `5` | Cambiar de modo (`Studio`, `Trainer`, `Telemetry`, `Art`, `Sounds`) |
 | `s` | Cambiar rápido al siguiente instrumento favorito (desde cualquier pestaña) |
+| `Shift + S` | Activar/desactivar modo **Split** (2 instrumentos: mano izquierda / derecha) |
+| `,` / `.` | Mover el punto de corte del Split (por defecto `C4`) |
+| `Shift + M` | Activar/desactivar **Metrónomo** visual + audio (woodblock GM) |
+| `-` / `=` · `b` | Bajar/subir BPM (±5, `40–220`) · cambiar compás (`4/4`, `3/4`, `6/8`, `2/4`) |
 | `p` | Activar/desactivar **Play Mode** (teclado del Mac como piano cromático: `a w s e d f t g y h u j k`, `[` `]` octava, `Space` sustain, `Esc` salir) |
 | `d` | Modo **Demo** (progresión `Cmaj9 → Am9 → Dm9 → G13 → Fmaj7 → Em7`) |
 | `m` | Activar/silenciar el audio |
 | `g` | Activar/desactivar acompañante generativo (arpegios reactivos bajo `C4`) |
 | `Shift + R` | Iniciar / detener grabación de sesión `.mid` |
-| `↑/↓` o `j/k` · `Enter` | En `Sounds`: navegar y cargar instrumento con acorde de prueba |
+| `Tab` · `↑/↓` o `j/k` · `Enter` | En `Sounds`: elegir mano (RH/LH), navegar y cargar instrumento con prueba |
 | `f` · `v` · `c` · `l` | En `Sounds`: favoritos/128 GM · reverb · chorus · cambiar `.sf2` |
 | `t` / `r` / `n` | En `Trainer`: cambiar reto / repetir audio / saltar |
 | `x` | En `Telemetry`: reiniciar estadísticas |

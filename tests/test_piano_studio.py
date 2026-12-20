@@ -11,7 +11,8 @@ import mido
 import numpy as np
 
 from piano_studio.app import PianoStudioApp
-from piano_studio.synth import FeltPianoSynth, FluidSynthBackend, discover_soundfonts
+from piano_studio.metronome import MetronomeEngine
+from piano_studio.synth import FeltPianoSynth, FluidSynthBackend, PianoAudioEngine, discover_soundfonts
 from piano_studio.telemetry import SessionTelemetry
 from piano_studio.theory import TrainerEngine, detect_chord, midi_to_name
 
@@ -103,6 +104,50 @@ class FluidSynthTests(unittest.TestCase):
             backend.close()
 
 
+class MetronomeTests(unittest.TestCase):
+    def test_metronome_beats_bpm_and_signatures(self) -> None:
+        m = MetronomeEngine(bpm=120)
+        self.assertEqual(m.adjust_bpm(-200), 40)
+        self.assertEqual(m.adjust_bpm(500), 220)
+        m.bpm = 120  # 0.5s per beat
+        self.assertEqual(m.signature_label, "4/4")
+        self.assertTrue(m.toggle(now=10.0))
+        self.assertEqual(m.tick(now=10.0), 1)
+        self.assertIn("◆", m.visual_dots())
+        self.assertIsNone(m.tick(now=10.2))
+        self.assertEqual(m.tick(now=10.5), 2)
+        self.assertIn("●", m.visual_dots())
+        self.assertEqual(m.cycle_signature(), "3/4")
+        self.assertEqual(m.beats_per_bar, 3)
+
+
+class SplitAndClickTests(unittest.TestCase):
+    def test_split_routing_and_drum_clicks_headless(self) -> None:
+        engine = PianoAudioEngine(enabled=True, start_driver=False)
+        try:
+            self.assertEqual(engine.backend_name, "FluidSynth")
+            self.assertTrue(engine.toggle_split())
+            engine.set_program(32, hand="left")
+            engine.set_program(4, hand="right")
+            self.assertEqual(engine.left_program, 32)
+            self.assertEqual(engine.program, 4)
+
+            engine.note_on(48, 90)  # below C4 -> channel 1
+            engine.note_on(64, 90)  # above C4 -> channel 0
+            self.assertEqual(engine._note_channels[48], 1)
+            self.assertEqual(engine._note_channels[64], 0)
+
+            # Shifting split point and turning off mid-note must still release cleanly
+            engine.shift_split_point(2)
+            self.assertEqual(engine.split_point, 62)
+            engine.note_off(48)
+            engine.note_off(64)
+            engine.play_click(accent=True)
+            engine.play_click(accent=False)
+        finally:
+            engine.close()
+
+
 class AppHeadlessTests(unittest.TestCase):
     def test_tui_views_sounds_play_mode_demo_and_recording(self) -> None:
         async def _run() -> None:
@@ -145,6 +190,34 @@ class AppHeadlessTests(unittest.TestCase):
                     initial_cho = app.synth.chorus_on
                     await pilot.press("c")
                     self.assertNotEqual(app.synth.chorus_on, initial_cho)
+
+                    # Assign left-hand instrument via Tab in Sounds tab
+                    await pilot.press("tab")
+                    await pilot.pause()
+                    self.assertEqual(app.sound_target_hand, "left")
+                    await pilot.press("down")
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    self.assertNotEqual(app.synth.left_program, 32)
+
+                    # Test Metronome (M, =, -, b) and Split (S, ., ,)
+                    await pilot.press("M")
+                    self.assertTrue(app.metronome.enabled)
+                    bpm0 = app.metronome.bpm
+                    await pilot.press("equals_sign")
+                    self.assertEqual(app.metronome.bpm, bpm0 + 5)
+                    await pilot.press("minus")
+                    self.assertEqual(app.metronome.bpm, bpm0)
+                    await pilot.press("b")
+                    self.assertEqual(app.metronome.signature_label, "3/4")
+
+                    await pilot.press("S")
+                    self.assertTrue(app.synth.split_enabled)
+                    sp0 = app.synth.split_point
+                    await pilot.press("full_stop")
+                    self.assertEqual(app.synth.split_point, sp0 + 1)
+                    await pilot.press("comma")
+                    self.assertEqual(app.synth.split_point, sp0)
 
                     # Start recording, play Cm via virtual play mode (a, e, g)
                     await pilot.press("1")

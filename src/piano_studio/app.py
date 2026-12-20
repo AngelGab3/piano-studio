@@ -11,6 +11,7 @@ from textual.containers import Vertical
 from textual.widgets import ContentSwitcher, Static
 
 from piano_studio.gm_instruments import FAVORITE_PROGRAMS, instrument_name
+from piano_studio.metronome import MetronomeEngine
 from piano_studio.midi_engine import MidiEngine
 from piano_studio.synth import PianoAudioEngine
 from piano_studio.telemetry import SessionTelemetry
@@ -131,6 +132,14 @@ class PianoStudioApp(App[None]):
         Binding("v", "toggle_reverb", "Reverb", show=False),
         Binding("c", "toggle_chorus", "Chorus", show=False),
         Binding("l", "cycle_soundfont", "SoundFont", show=False),
+        Binding("M", "toggle_metronome", "Metronome", show=False),
+        Binding("minus", "adjust_bpm(-5)", "BPM -", show=False),
+        Binding("equals_sign", "adjust_bpm(5)", "BPM +", show=False),
+        Binding("b", "cycle_signature", "Signature", show=False),
+        Binding("S", "toggle_split", "Split", show=False),
+        Binding("comma", "shift_split(-1)", "Split -", show=False),
+        Binding("full_stop", "shift_split(1)", "Split +", show=False),
+        Binding("tab", "toggle_sound_hand", "Hand", show=False, priority=True),
         Binding("up", "sound_cursor(-1)", "Up", show=False),
         Binding("down", "sound_cursor(1)", "Down", show=False),
         Binding("k", "sound_cursor(-1)", "Up", show=False),
@@ -154,6 +163,7 @@ class PianoStudioApp(App[None]):
         )
         self.telemetry = SessionTelemetry()
         self.trainer = TrainerEngine()
+        self.metronome = MetronomeEngine()
         self.midi = MidiEngine(self.synth, self.telemetry, self.trainer)
 
         self.active_mode: str = "studio"
@@ -163,6 +173,7 @@ class PianoStudioApp(App[None]):
 
         self.show_all_gm: bool = False
         self.sound_cursor_idx: int = 0
+        self.sound_target_hand: str = "right"
 
     def _sound_catalog(self) -> list[int]:
         if self.show_all_gm:
@@ -197,10 +208,17 @@ class PianoStudioApp(App[None]):
         self.midi.close()
 
     def _on_tick(self) -> None:
+        if not self.is_mounted:
+            return
         self.midi.tick()
+        beat = self.metronome.tick()
+        if beat is not None:
+            self.synth.play_click(accent=(beat == 1))
         self._refresh_ui()
 
     def _refresh_ui(self) -> None:
+        if not self.is_mounted:
+            return
         active = self.midi.active_notes()
         chord = self.midi.active_chord()
 
@@ -214,6 +232,12 @@ class PianoStudioApp(App[None]):
         rec_txt = "  ● REC" if self.telemetry.is_recording else ""
         demo_txt = "  DEMO" if self.midi.demo_enabled else ""
         arp_txt = "  ARP" if self.midi.companion_enabled else ""
+        split_txt = f"  SPLIT@{self.synth.split_point_name}" if self.synth.split_enabled else ""
+        metro_txt = (
+            f"  {self.metronome.bpm}bpm {self.metronome.visual_dots()}"
+            if self.metronome.enabled
+            else ""
+        )
         keys_txt = f"  KEYS(C{self.virtual_octave})" if self.play_mode else ""
         mode_tabs = " ".join(
             f"[bold reverse] {idx} {label} [/]" if self.active_mode == key else f" {idx} {label} "
@@ -227,7 +251,7 @@ class PianoStudioApp(App[None]):
         )
         self.query_one("#header-bar", Static).update(
             f"{mode_tabs}  │  {port_txt}  │  {self.synth.instrument_label}  │  Audio:{audio_txt}"
-            f"{keys_txt}{demo_txt}{arp_txt}{rec_txt}"
+            f"{split_txt}{metro_txt}{keys_txt}{demo_txt}{arp_txt}{rec_txt}"
         )
 
         # Active mode panel
@@ -236,10 +260,23 @@ class PianoStudioApp(App[None]):
             notes_str = "  ".join(chord.note_names) if chord.note_names else "—"
             intervals_str = " ".join(chord.intervals) if chord.intervals else "—"
             pedal_str = "SUS ON" if self.midi.sustain_on else "SUS off"
+            metro_line = (
+                f"Metronome: {self.metronome.bpm} BPM {self.metronome.signature_label} {self.metronome.visual_dots()}"
+                if self.metronome.enabled
+                else f"Metronome: OFF ({self.metronome.bpm} BPM {self.metronome.signature_label})"
+            )
+            if self.synth.split_enabled:
+                third_line = (
+                    f"Split @{self.synth.split_point_name}: LH {self.synth.left_instrument_label}  │  "
+                    f"RH {self.synth.instrument_label}"
+                )
+            else:
+                third_line = f"Scales: {scales}   │   {metro_line}"
             self.query_one("#studio-readout", Static).update(
-                f"[bold]{chord.name}[/]   [dim]{chord.quality}[/]   │   {pedal_str}   │   Vel: {self.midi.last_velocity:>3}\n"
+                f"[bold]{chord.name}[/]   [dim]{chord.quality}[/]   │   {pedal_str}   │   "
+                f"Vel: {self.midi.last_velocity:>3}   │   {metro_line if self.synth.split_enabled else ''}\n"
                 f"Notes: {notes_str}   │   Intervals: {intervals_str}\n"
-                f"Scales: {scales}"
+                f"{third_line}"
             )
             self.query_one("#waterfall", WaterfallWidget).update_events(self.midi.recent_events(3.0))
 
@@ -292,16 +329,17 @@ class PianoStudioApp(App[None]):
         elif self.active_mode == "sounds":
             catalog = self._sound_catalog()
             self.sound_cursor_idx = max(0, min(len(catalog) - 1, self.sound_cursor_idx))
-            view_rows = max(8, self.size.height - 17)
+            view_rows = max(8, self.size.height - 18)
             start = max(0, min(self.sound_cursor_idx - view_rows // 2, len(catalog) - view_rows))
             end = min(len(catalog), start + view_rows)
 
+            active_prog = self.synth.left_program if self.sound_target_hand == "left" else self.synth.program
             lines: list[str] = []
             for idx in range(start, end):
                 prog = catalog[idx]
                 name = instrument_name(prog)
                 is_cursor = idx == self.sound_cursor_idx
-                is_active = prog == self.synth.program
+                is_active = prog == active_prog
                 pointer = "▶ " if is_cursor else "  "
                 badge = "  ● ACTIVE" if is_active else ""
                 row = f"{pointer}#{prog:03d}  {name}{badge}"
@@ -315,18 +353,22 @@ class PianoStudioApp(App[None]):
             filter_lbl = "All 128 GM" if self.show_all_gm else f"Favorites ({len(FAVORITE_PROGRAMS)})"
             rev_lbl = "ON" if self.synth.reverb_on else "OFF"
             cho_lbl = "ON" if self.synth.chorus_on else "OFF"
+            split_lbl = f"ON @ {self.synth.split_point_name}" if self.synth.split_enabled else "OFF"
+            hand_lbl = "LEFT (SPLIT)" if self.sound_target_hand == "left" else "RIGHT / MAIN"
             sf_count = len(self.synth.soundfonts)
             sf_hint = f" ({sf_count} .sf2)" if sf_count > 1 else ""
             header = (
                 f"[bold]SOUND ENGINE: {self.synth.backend_name}[/]  ·  "
-                f"{self.synth.soundfont_name}{sf_hint}\n"
-                f"Active: [bold]{self.synth.instrument_label}[/]   │   "
-                f"Reverb: {rev_lbl}   │   Chorus: {cho_lbl}   │   List: {filter_lbl}\n"
+                f"{self.synth.soundfont_name}{sf_hint}   │   "
+                f"Split: {split_lbl}   │   Editing: [bold reverse] {hand_lbl} [/]\n"
+                f"RH: [bold]{self.synth.instrument_label}[/]   │   "
+                f"LH: [bold]{self.synth.left_instrument_label}[/]   │   "
+                f"Rev:{rev_lbl}  Cho:{cho_lbl}  List:{filter_lbl}\n"
                 f"{'─' * 68}\n"
             )
             footer_hint = (
-                "\n[dim]↑/↓ or j/k: move   Enter: load & preview   "
-                "f: toggle 16/128   v: reverb   c: chorus   l: cycle .sf2[/]"
+                "\n[dim]Tab: switch hand   ↑/↓ j/k: move   Enter: load & preview   "
+                "Shift+S: split   ,/.: split key   f: 16/128   v: rev   c: cho   l: .sf2[/]"
             )
             self.query_one("#sounds-panel", Static).update(header + "\n".join(lines) + footer_hint)
 
@@ -336,6 +378,7 @@ class PianoStudioApp(App[None]):
             sustained=set(self.midi.sustained),
             key_counts=self.telemetry.key_counts,
             show_heatmap=(self.active_mode == "telemetry"),
+            split_point=(self.synth.split_point if self.synth.split_enabled else None),
         )
 
         # Footer
@@ -346,8 +389,8 @@ class PianoStudioApp(App[None]):
             )
         else:
             footer = (
-                "1-5 Views  │  s Sound  │  p Play Keys  │  d Demo  │  "
-                "m Audio  │  g Arp  │  Shift+R Rec  │  q Quit"
+                "1-5 Views  │  s Sound  │  S Split  │  M Metro (-/= bpm, b sig)  │  "
+                "p Keys  │  d Demo  │  m Audio  │  g Arp  │  R Rec  │  q Quit"
             )
         self.query_one("#footer-bar", Static).update(footer)
 
@@ -393,10 +436,20 @@ class PianoStudioApp(App[None]):
         self._refresh_ui()
 
     def action_cycle_sound(self) -> None:
-        prog = self.synth.cycle_favorite(1)
+        prog = self.synth.cycle_favorite(1, hand="right")
         catalog = self._sound_catalog()
-        if prog in catalog:
+        if prog in catalog and self.sound_target_hand == "right":
             self.sound_cursor_idx = catalog.index(prog)
+        self._refresh_ui()
+
+    def action_toggle_sound_hand(self) -> None:
+        if self.active_mode != "sounds":
+            return
+        self.sound_target_hand = "left" if self.sound_target_hand == "right" else "right"
+        catalog = self._sound_catalog()
+        target_prog = self.synth.left_program if self.sound_target_hand == "left" else self.synth.program
+        if target_prog in catalog:
+            self.sound_cursor_idx = catalog.index(target_prog)
         self._refresh_ui()
 
     def action_toggle_sounds_filter(self) -> None:
@@ -404,8 +457,9 @@ class PianoStudioApp(App[None]):
             return
         self.show_all_gm = not self.show_all_gm
         catalog = self._sound_catalog()
-        if self.synth.program in catalog:
-            self.sound_cursor_idx = catalog.index(self.synth.program)
+        target_prog = self.synth.left_program if self.sound_target_hand == "left" else self.synth.program
+        if target_prog in catalog:
+            self.sound_cursor_idx = catalog.index(target_prog)
         else:
             self.sound_cursor_idx = 0
         self._refresh_ui()
@@ -422,8 +476,31 @@ class PianoStudioApp(App[None]):
             return
         catalog = self._sound_catalog()
         prog = catalog[self.sound_cursor_idx]
-        self.synth.set_program(prog)
-        self.synth.play_preview((60, 64, 67, 71), duration=0.7)
+        self.synth.set_program(prog, hand=self.sound_target_hand)
+        if self.sound_target_hand == "left":
+            self.synth.play_preview((48, 52, 55), duration=0.7, channel=1)
+        else:
+            self.synth.play_preview((60, 64, 67, 71), duration=0.7, channel=0)
+        self._refresh_ui()
+
+    def action_toggle_metronome(self) -> None:
+        self.metronome.toggle()
+        self._refresh_ui()
+
+    def action_adjust_bpm(self, delta: int) -> None:
+        self.metronome.adjust_bpm(delta)
+        self._refresh_ui()
+
+    def action_cycle_signature(self) -> None:
+        self.metronome.cycle_signature()
+        self._refresh_ui()
+
+    def action_toggle_split(self) -> None:
+        self.synth.toggle_split()
+        self._refresh_ui()
+
+    def action_shift_split(self, delta: int) -> None:
+        self.synth.shift_split_point(delta)
         self._refresh_ui()
 
     def action_toggle_reverb(self) -> None:

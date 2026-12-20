@@ -1,4 +1,4 @@
-"""Audio backends for piano-studio: FluidSynth (.sf2, 128 GM instruments) + FeltPianoSynth fallback."""
+"""Audio backends for piano-studio: FluidSynth (.sf2, multi-channel split + drum clicks) + FeltPianoSynth fallback."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import time
 import numpy as np
 
 from piano_studio.gm_instruments import FAVORITE_PROGRAMS, instrument_name
-from piano_studio.theory import midi_to_freq
+from piano_studio.theory import midi_to_freq, midi_to_name
 
 try:
     import sounddevice as sd
@@ -101,10 +101,9 @@ class FluidSynthBackend:
 
         self._lib = lib
         self._lock = threading.Lock()
-        self._channel = 0
         self._sfid = -1
         self.soundfont_path = soundfont_path
-        self.program = 0
+        self.channel_programs: dict[int, int] = {0: 0, 1: 32}
         self.reverb_on = True
         self.chorus_on = False
 
@@ -136,6 +135,10 @@ class FluidSynthBackend:
             self.close()
             raise
 
+    @property
+    def program(self) -> int:
+        return self.channel_programs.get(0, 0)
+
     def load_soundfont(self, soundfont_path: Path) -> None:
         with self._lock:
             sfid = int(self._lib.fluid_synth_sfload(self._synth, str(soundfont_path).encode("utf-8"), 1))
@@ -143,31 +146,41 @@ class FluidSynthBackend:
                 raise RuntimeError(f"Failed to load SoundFont: {soundfont_path}")
             self._sfid = sfid
             self.soundfont_path = soundfont_path
-            self._lib.fluid_synth_program_select(self._synth, self._channel, self._sfid, 0, self.program)
+            for chan, prog in self.channel_programs.items():
+                self._lib.fluid_synth_program_select(self._synth, chan, self._sfid, 0, prog)
 
-    def set_program(self, program: int) -> None:
+    def set_program(self, program: int, channel: int = 0) -> None:
         clamped = max(0, min(127, int(program)))
         with self._lock:
             if self._synth and self._sfid >= 0:
-                self._lib.fluid_synth_all_notes_off(self._synth, self._channel)
-                self._lib.fluid_synth_program_select(self._synth, self._channel, self._sfid, 0, clamped)
-            self.program = clamped
+                self._lib.fluid_synth_all_notes_off(self._synth, int(channel))
+                self._lib.fluid_synth_program_select(self._synth, int(channel), self._sfid, 0, clamped)
+            self.channel_programs[int(channel)] = clamped
 
-    def note_on(self, midi: int, velocity: int = 90) -> None:
+    def note_on(self, midi: int, velocity: int = 90, channel: int = 0) -> None:
         vel = max(1, min(127, int(velocity)))
         with self._lock:
             if self._synth:
-                self._lib.fluid_synth_noteon(self._synth, self._channel, int(midi), vel)
+                self._lib.fluid_synth_noteon(self._synth, int(channel), int(midi), vel)
 
-    def note_off(self, midi: int) -> None:
+    def note_off(self, midi: int, channel: int = 0) -> None:
         with self._lock:
             if self._synth:
-                self._lib.fluid_synth_noteoff(self._synth, self._channel, int(midi))
+                self._lib.fluid_synth_noteoff(self._synth, int(channel), int(midi))
 
-    def set_sustain(self, on: bool) -> None:
+    def set_sustain(self, on: bool, channel: int = 0) -> None:
         with self._lock:
             if self._synth:
-                self._lib.fluid_synth_cc(self._synth, self._channel, 64, 127 if on else 0)
+                self._lib.fluid_synth_cc(self._synth, int(channel), 64, 127 if on else 0)
+
+    def play_click(self, accent: bool = False) -> None:
+        """Play GM channel 9 Hi/Lo Wood Block metronome click."""
+        note = 76 if accent else 77
+        vel = 108 if accent else 76
+        self.note_on(note, vel, channel=9)
+        timer = threading.Timer(0.08, self.note_off, args=(note, 9))
+        timer.daemon = True
+        timer.start()
 
     def set_reverb(self, on: bool) -> None:
         with self._lock:
@@ -181,10 +194,10 @@ class FluidSynthBackend:
             if self._synth:
                 self._lib.fluid_synth_set_chorus_on(self._synth, 1 if on else 0)
 
-    def all_notes_off(self) -> None:
+    def all_notes_off(self, channel: int = 0) -> None:
         with self._lock:
             if self._synth:
-                self._lib.fluid_synth_all_notes_off(self._synth, self._channel)
+                self._lib.fluid_synth_all_notes_off(self._synth, int(channel))
 
     def close(self) -> None:
         with self._lock:
@@ -283,6 +296,9 @@ class FeltPianoSynth:
                 for voice in self._voices.values():
                     voice.released = True
 
+    def play_click(self, accent: bool = False) -> None:
+        self.note_on(96 if accent else 88, velocity=100 if accent else 70, auto_release=0.05)
+
     def play_preview(self, notes: tuple[int, ...] | list[int], duration: float = 0.9) -> None:
         if not self.enabled:
             return
@@ -363,7 +379,7 @@ class FeltPianoSynth:
 
 
 class PianoAudioEngine:
-    """Unified audio engine preferring FluidSynth + SoundFont2 with FeltPianoSynth fallback."""
+    """Unified audio engine with FluidSynth 2-channel split, drum clicks, and FeltPianoSynth fallback."""
 
     def __init__(
         self,
@@ -373,7 +389,13 @@ class PianoAudioEngine:
         soundfonts_dir: Path | None = None,
     ) -> None:
         self.enabled: bool = enabled
-        self.program: int = 0
+        self.program: int = 0       # Channel 0: right / main hand
+        self.left_program: int = 32  # Channel 1: left hand when split is active (Acoustic Bass)
+        self.split_enabled: bool = False
+        self.split_point: int = 60  # C4
+        self._note_channels: dict[int, int] = {}
+        self._chan_lock = threading.Lock()
+
         self.reverb_on: bool = True
         self.chorus_on: bool = False
         extra = (soundfonts_dir,) if soundfonts_dir is not None else ()
@@ -410,27 +432,57 @@ class PianoAudioEngine:
             return "Felt Piano (Built-in)"
         return f"#{self.program:03d} {instrument_name(self.program)}"
 
+    @property
+    def left_instrument_label(self) -> str:
+        if self._fluid is None:
+            return "Felt Piano (Built-in)"
+        return f"#{self.left_program:03d} {instrument_name(self.left_program)}"
+
+    @property
+    def split_point_name(self) -> str:
+        return midi_to_name(self.split_point)
+
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
         if self._fluid is not None and not enabled:
-            self._fluid.all_notes_off()
+            self._fluid.all_notes_off(0)
+            self._fluid.all_notes_off(1)
         if self._felt is not None:
             self._felt.set_enabled(enabled)
 
-    def set_program(self, program: int) -> None:
+    def set_program(self, program: int, hand: str = "right") -> None:
         clamped = max(0, min(127, int(program)))
-        self.program = clamped
-        if self._fluid is not None:
-            self._fluid.set_program(clamped)
+        if hand == "left":
+            self.left_program = clamped
+            if self._fluid is not None:
+                self._fluid.set_program(clamped, channel=1)
+        else:
+            self.program = clamped
+            if self._fluid is not None:
+                self._fluid.set_program(clamped, channel=0)
 
-    def cycle_favorite(self, step: int = 1) -> int:
-        if self.program in FAVORITE_PROGRAMS:
-            idx = FAVORITE_PROGRAMS.index(self.program)
+    def cycle_favorite(self, step: int = 1, hand: str = "right") -> int:
+        current = self.left_program if hand == "left" else self.program
+        if current in FAVORITE_PROGRAMS:
+            idx = FAVORITE_PROGRAMS.index(current)
             next_prog = FAVORITE_PROGRAMS[(idx + step) % len(FAVORITE_PROGRAMS)]
         else:
             next_prog = FAVORITE_PROGRAMS[0]
-        self.set_program(next_prog)
+        self.set_program(next_prog, hand=hand)
         return next_prog
+
+    def toggle_split(self) -> bool:
+        self.split_enabled = not self.split_enabled
+        if self._fluid is not None:
+            self._fluid.all_notes_off(0)
+            self._fluid.all_notes_off(1)
+        with self._chan_lock:
+            self._note_channels.clear()
+        return self.split_enabled
+
+    def shift_split_point(self, delta: int) -> int:
+        self.split_point = max(36, min(84, self.split_point + int(delta)))
+        return self.split_point
 
     def cycle_soundfont(self) -> str:
         if self._fluid is None or len(self.soundfonts) <= 1:
@@ -452,38 +504,68 @@ class PianoAudioEngine:
             self._fluid.set_chorus(self.chorus_on)
         return self.chorus_on
 
-    def note_on(self, midi: int, velocity: int = 90, auto_release: float | None = None) -> None:
+    def play_click(self, accent: bool = False) -> None:
         if not self.enabled:
             return
         if self._fluid is not None:
-            self._fluid.note_on(midi, velocity)
+            self._fluid.play_click(accent=accent)
+        elif self._felt is not None:
+            self._felt.play_click(accent=accent)
+
+    def note_on(
+        self,
+        midi: int,
+        velocity: int = 90,
+        auto_release: float | None = None,
+        channel: int | None = None,
+    ) -> None:
+        if not self.enabled:
+            return
+        if channel is None:
+            chan = 1 if (self.split_enabled and midi < self.split_point) else 0
+        else:
+            chan = int(channel)
+
+        with self._chan_lock:
+            self._note_channels[midi] = chan
+
+        if self._fluid is not None:
+            self._fluid.note_on(midi, velocity, channel=chan)
             if auto_release is not None:
-                timer = threading.Timer(auto_release, self._fluid.note_off, args=(midi,))
+                timer = threading.Timer(auto_release, self._fluid.note_off, args=(midi, chan))
                 timer.daemon = True
                 timer.start()
         elif self._felt is not None:
             self._felt.note_on(midi, velocity, auto_release=auto_release)
 
     def note_off(self, midi: int) -> None:
+        with self._chan_lock:
+            chan = self._note_channels.pop(midi, 0)
         if self._fluid is not None:
-            self._fluid.note_off(midi)
+            self._fluid.note_off(midi, channel=chan)
         elif self._felt is not None:
             self._felt.note_off(midi)
 
     def set_sustain(self, on: bool) -> None:
         if self._fluid is not None:
-            self._fluid.set_sustain(on)
+            self._fluid.set_sustain(on, channel=0)
+            self._fluid.set_sustain(on, channel=1)
         elif self._felt is not None:
             self._felt.set_sustain(on)
 
-    def play_preview(self, notes: tuple[int, ...] | list[int], duration: float = 0.9) -> None:
+    def play_preview(
+        self,
+        notes: tuple[int, ...] | list[int],
+        duration: float = 0.9,
+        channel: int | None = None,
+    ) -> None:
         if not self.enabled:
             return
         for idx, midi in enumerate(notes):
             def _trigger(n: int = midi, delay: float = idx * 0.12) -> None:
                 if delay > 0:
                     time.sleep(delay)
-                self.note_on(n, velocity=82, auto_release=duration)
+                self.note_on(n, velocity=82, auto_release=duration, channel=channel)
 
             threading.Thread(target=_trigger, daemon=True).start()
 

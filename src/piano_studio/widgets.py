@@ -67,6 +67,7 @@ class PianoKeyboardWidget(Widget):
         self.sustained: set[int] = set()
         self.key_counts: dict[int, int] = {}
         self.show_heatmap: bool = False
+        self.split_point: int | None = None
 
     def update_state(
         self,
@@ -74,12 +75,14 @@ class PianoKeyboardWidget(Widget):
         sustained: set[int],
         key_counts: dict[int, int] | None = None,
         show_heatmap: bool = False,
+        split_point: int | None = None,
     ) -> None:
         self.pressed = pressed
         self.sustained = sustained
         if key_counts is not None:
             self.key_counts = key_counts
         self.show_heatmap = show_heatmap
+        self.split_point = split_point
         self.refresh()
 
     def render(self) -> Text:
@@ -141,11 +144,16 @@ class PianoKeyboardWidget(Widget):
                         text.append(sep, style=f"{BORDER} on {bg}")
             text.append("\n")
 
-        # Row 3: lower white key faces
+        # Row 3: lower white key faces (with optional split marker)
+        split_col: int | None = None
+        if self.split_point is not None:
+            split_col = _note_x(self.split_point, width)
         for c in range(width):
             wk = col_to_white[c]
             is_c = (wk % 12) == 0
-            if wk in self.pressed:
+            if split_col is not None and c == split_col:
+                text.append("┃", style=f"bold {INK} on {SEL}")
+            elif wk in self.pressed:
                 bg = _vel_shade(self.pressed[wk])
                 text.append("▄", style=f"{INK} on {bg}")
             elif wk in self.sustained:
@@ -156,7 +164,7 @@ class PianoKeyboardWidget(Widget):
                 text.append(ch, style=f"{MUTED if is_c else BORDER} on {bg}")
         text.append("\n")
 
-        # Row 4: octave labels under each C key
+        # Row 4: octave labels under each C key (plus L┃R split marker)
         label_row = [" "] * width
         for note in range(24, MAX_MIDI + 1, 12):  # C1..C8
             octave = (note // 12) - 1
@@ -166,6 +174,11 @@ class PianoKeyboardWidget(Widget):
             if 0 <= col < width - len(lbl) + 1:
                 for i, ch in enumerate(lbl):
                     label_row[col + i] = ch
+        if split_col is not None:
+            for offset, ch in ((-1, "L"), (0, "┃"), (1, "R")):
+                pos = split_col + offset
+                if 0 <= pos < width:
+                    label_row[pos] = ch
         text.append("".join(label_row), style=f"{MUTED} on {BG}")
         return text
 
