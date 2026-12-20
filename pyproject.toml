@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "piano-studio"
+version = "0.1.0"
+description = "Sequoia Monochrome Light terminal MIDI studio for 88-key pianos (Alesis Recital Play)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "textual>=1.0.0",
+    "mido>=1.3.2",
+    "python-rtmidi>=1.5.8",
+    "numpy>=1.26.0",
+    "sounddevice>=0.5.0",
+]
+
+[project.scripts]
+piano-studio = "piano_studio.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/piano_studio"]
