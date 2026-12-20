@@ -11,7 +11,7 @@ import mido
 import numpy as np
 
 from piano_studio.app import PianoStudioApp
-from piano_studio.synth import FeltPianoSynth
+from piano_studio.synth import FeltPianoSynth, FluidSynthBackend, discover_soundfonts
 from piano_studio.telemetry import SessionTelemetry
 from piano_studio.theory import TrainerEngine, detect_chord, midi_to_name
 
@@ -25,7 +25,6 @@ class TheoryTests(unittest.TestCase):
         self.assertEqual(detect_chord({60, 64, 67, 71}).name, "Cmaj7")
         self.assertEqual(detect_chord({50, 57, 60, 64, 65}).name, "Dm9")
         self.assertEqual(detect_chord({55, 59, 62, 65}).name, "G7")
-        # Inversion: C major with E in the bass
         self.assertEqual(detect_chord({52, 60, 67}).name, "C/E")
         self.assertEqual(midi_to_name(60), "C4")
 
@@ -81,8 +80,31 @@ class SynthTests(unittest.TestCase):
         self.assertGreater(float(np.max(np.abs(block))), 0.01)
 
 
+class FluidSynthTests(unittest.TestCase):
+    def test_fluidsynth_loads_generaluser_headless(self) -> None:
+        soundfonts = discover_soundfonts()
+        self.assertTrue(soundfonts, "Expected at least one .sf2 SoundFont in soundfonts/")
+        backend = FluidSynthBackend(soundfonts[0], start_driver=False)
+        try:
+            for prog in (0, 4, 89):
+                backend.set_program(prog)
+                self.assertEqual(backend.program, prog)
+            backend.set_reverb(False)
+            self.assertFalse(backend.reverb_on)
+            backend.set_reverb(True)
+            self.assertTrue(backend.reverb_on)
+            backend.set_chorus(True)
+            self.assertTrue(backend.chorus_on)
+            backend.set_sustain(True)
+            backend.note_on(60, 96)
+            backend.note_off(60)
+            backend.set_sustain(False)
+        finally:
+            backend.close()
+
+
 class AppHeadlessTests(unittest.TestCase):
-    def test_tui_views_play_mode_demo_and_recording(self) -> None:
+    def test_tui_views_sounds_play_mode_demo_and_recording(self) -> None:
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 rec_dir = Path(tmp)
@@ -91,13 +113,41 @@ class AppHeadlessTests(unittest.TestCase):
                     await pilot.pause()
                     self.assertEqual(app.active_mode, "studio")
 
-                    # Switch through all 4 modes
-                    for key, mode in (("2", "trainer"), ("3", "telemetry"), ("4", "art"), ("1", "studio")):
+                    # Switch through all 5 modes
+                    for key, mode in (
+                        ("2", "trainer"),
+                        ("3", "telemetry"),
+                        ("4", "art"),
+                        ("5", "sounds"),
+                        ("1", "studio"),
+                    ):
                         await pilot.press(key)
                         await pilot.pause()
                         self.assertEqual(app.active_mode, mode)
 
-                    # Start recording, play C major via virtual play mode (a, e, g)
+                    # Quick cycle sound with 's'
+                    await pilot.press("s")
+                    await pilot.pause()
+                    self.assertNotEqual(app.synth.program, 0)
+
+                    # Test Sounds tab browsing, filter toggle, and FX toggles
+                    await pilot.press("5")
+                    await pilot.pause()
+                    await pilot.press("f")
+                    await pilot.pause()
+                    self.assertTrue(app.show_all_gm)
+                    await pilot.press("down")
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    initial_rev = app.synth.reverb_on
+                    await pilot.press("v")
+                    self.assertNotEqual(app.synth.reverb_on, initial_rev)
+                    initial_cho = app.synth.chorus_on
+                    await pilot.press("c")
+                    self.assertNotEqual(app.synth.chorus_on, initial_cho)
+
+                    # Start recording, play Cm via virtual play mode (a, e, g)
+                    await pilot.press("1")
                     await pilot.press("R")
                     self.assertTrue(app.telemetry.is_recording)
 
@@ -107,16 +157,14 @@ class AppHeadlessTests(unittest.TestCase):
                     await pilot.press("e")  # D#4
                     await pilot.press("g")  # G4
                     await pilot.pause()
-                    chord = app.midi.active_chord()
-                    self.assertEqual(chord.name, "Cm")
+                    self.assertEqual(app.midi.active_chord().name, "Cm")
 
                     # Exit play mode, stop recording, verify .mid written
                     await pilot.press("escape")
                     self.assertFalse(app.play_mode)
                     await pilot.press("R")
                     self.assertFalse(app.telemetry.is_recording)
-                    mid_files = list(rec_dir.glob("*.mid"))
-                    self.assertEqual(len(mid_files), 1)
+                    self.assertEqual(len(list(rec_dir.glob("*.mid"))), 1)
 
                     # Toggle Demo mode on & off
                     await pilot.press("d")

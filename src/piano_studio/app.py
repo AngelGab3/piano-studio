@@ -10,8 +10,9 @@ from textual.binding import Binding
 from textual.containers import Vertical
 from textual.widgets import ContentSwitcher, Static
 
+from piano_studio.gm_instruments import FAVORITE_PROGRAMS, instrument_name
 from piano_studio.midi_engine import MidiEngine
-from piano_studio.synth import FeltPianoSynth
+from piano_studio.synth import PianoAudioEngine
 from piano_studio.telemetry import SessionTelemetry
 from piano_studio.theory import TrainerEngine
 from piano_studio.widgets import (
@@ -42,7 +43,7 @@ RECORDINGS_DIR = Path(__file__).resolve().parents[2] / "recordings"
 
 
 class PianoStudioApp(App[None]):
-    """Unified 88-key MIDI visualizer, trainer, telemetry, and Braille art TUI."""
+    """Unified 88-key MIDI visualizer, trainer, telemetry, Braille art, and FluidSynth TUI."""
 
     TITLE = "piano-studio"
     CSS = """
@@ -95,6 +96,12 @@ class PianoStudioApp(App[None]):
         content-align: center middle;
     }
 
+    #sounds-panel {
+        height: 1fr;
+        padding: 1 3;
+        background: #edeef2;
+    }
+
     #footer-bar {
         height: 1;
         background: #d4d5dc;
@@ -109,6 +116,8 @@ class PianoStudioApp(App[None]):
         Binding("2", "mode('trainer')", "Trainer", show=False),
         Binding("3", "mode('telemetry')", "Telemetry", show=False),
         Binding("4", "mode('art')", "Art", show=False),
+        Binding("5", "mode('sounds')", "Sounds", show=False),
+        Binding("s", "cycle_sound", "Sound", show=False),
         Binding("d", "toggle_demo", "Demo", show=False),
         Binding("m", "toggle_synth", "Audio", show=False),
         Binding("g", "toggle_companion", "Companion", show=False),
@@ -118,12 +127,31 @@ class PianoStudioApp(App[None]):
         Binding("n", "skip_challenge", "Skip", show=False),
         Binding("r", "replay_prompt", "Replay", show=False),
         Binding("x", "reset_telemetry", "Reset", show=False),
+        Binding("f", "toggle_sounds_filter", "Filter", show=False),
+        Binding("v", "toggle_reverb", "Reverb", show=False),
+        Binding("c", "toggle_chorus", "Chorus", show=False),
+        Binding("l", "cycle_soundfont", "SoundFont", show=False),
+        Binding("up", "sound_cursor(-1)", "Up", show=False),
+        Binding("down", "sound_cursor(1)", "Down", show=False),
+        Binding("k", "sound_cursor(-1)", "Up", show=False),
+        Binding("j", "sound_cursor(1)", "Down", show=False),
+        Binding("enter", "select_sound", "Select", show=False),
     ]
 
-    def __init__(self, *, enable_audio: bool = True, recordings_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        enable_audio: bool = True,
+        recordings_dir: Path | None = None,
+        soundfonts_dir: Path | None = None,
+    ) -> None:
         super().__init__()
         self.recordings_dir = recordings_dir or RECORDINGS_DIR
-        self.synth = FeltPianoSynth(enabled=enable_audio, start_stream=enable_audio)
+        self.synth = PianoAudioEngine(
+            enabled=enable_audio,
+            start_driver=enable_audio,
+            soundfonts_dir=soundfonts_dir,
+        )
         self.telemetry = SessionTelemetry()
         self.trainer = TrainerEngine()
         self.midi = MidiEngine(self.synth, self.telemetry, self.trainer)
@@ -132,6 +160,14 @@ class PianoStudioApp(App[None]):
         self.play_mode: bool = False
         self.virtual_octave: int = 4  # C4 = MIDI 60
         self.status_message: str = ""
+
+        self.show_all_gm: bool = False
+        self.sound_cursor_idx: int = 0
+
+    def _sound_catalog(self) -> list[int]:
+        if self.show_all_gm:
+            return list(range(128))
+        return list(FAVORITE_PROGRAMS)
 
     def compose(self) -> ComposeResult:
         yield Static(id="header-bar")
@@ -147,6 +183,8 @@ class PianoStudioApp(App[None]):
             with Vertical(id="art"):
                 yield BrailleArtWidget(id="braille-art")
                 yield Static(id="art-caption")
+            with Vertical(id="sounds"):
+                yield Static(id="sounds-panel")
         yield PianoKeyboardWidget(id="piano-keyboard")
         yield Static(id="footer-bar")
 
@@ -170,24 +208,26 @@ class PianoStudioApp(App[None]):
         port_txt = (
             f"MIDI: {self.midi.connected_port_name}"
             if self.midi.connected_port_name
-            else "MIDI: No device (plug USB or press [p]/[d])"
+            else "MIDI: No USB"
         )
         audio_txt = "ON" if self.synth.enabled else "OFF"
         rec_txt = "  ● REC" if self.telemetry.is_recording else ""
         demo_txt = "  DEMO" if self.midi.demo_enabled else ""
         arp_txt = "  ARP" if self.midi.companion_enabled else ""
         keys_txt = f"  KEYS(C{self.virtual_octave})" if self.play_mode else ""
-        mode_tabs = "  ".join(
+        mode_tabs = " ".join(
             f"[bold reverse] {idx} {label} [/]" if self.active_mode == key else f" {idx} {label} "
             for idx, key, label in (
                 (1, "studio", "Studio"),
                 (2, "trainer", "Trainer"),
                 (3, "telemetry", "Telemetry"),
                 (4, "art", "Art"),
+                (5, "sounds", "Sounds"),
             )
         )
         self.query_one("#header-bar", Static).update(
-            f"{mode_tabs}   │   {port_txt}   │   Audio:{audio_txt}{keys_txt}{demo_txt}{arp_txt}{rec_txt}"
+            f"{mode_tabs}  │  {port_txt}  │  {self.synth.instrument_label}  │  Audio:{audio_txt}"
+            f"{keys_txt}{demo_txt}{arp_txt}{rec_txt}"
         )
 
         # Active mode panel
@@ -218,7 +258,7 @@ class PianoStudioApp(App[None]):
                 f"{staff_block}\n"
                 f"   Playing: {held_str}  ({chord.name})\n"
                 f"   {self.trainer.last_feedback}\n\n"
-                f"   [dim][t] cycle drill   [r] replay audio   [n] skip[/]"
+                f"   [dim]t: cycle drill   r: replay audio   n: skip[/]"
             )
 
         elif self.active_mode == "telemetry":
@@ -227,7 +267,7 @@ class PianoStudioApp(App[None]):
             saved = (
                 f"Last saved: {self.telemetry.last_saved_path.name}"
                 if self.telemetry.last_saved_path
-                else "Press [Shift+R] to record a .mid session"
+                else "Press Shift+R to record a .mid session"
             )
             if self.status_message:
                 saved = self.status_message
@@ -249,6 +289,47 @@ class PianoStudioApp(App[None]):
                 f"Companion Arp: {'ON' if self.midi.companion_enabled else 'OFF'}"
             )
 
+        elif self.active_mode == "sounds":
+            catalog = self._sound_catalog()
+            self.sound_cursor_idx = max(0, min(len(catalog) - 1, self.sound_cursor_idx))
+            view_rows = max(8, self.size.height - 17)
+            start = max(0, min(self.sound_cursor_idx - view_rows // 2, len(catalog) - view_rows))
+            end = min(len(catalog), start + view_rows)
+
+            lines: list[str] = []
+            for idx in range(start, end):
+                prog = catalog[idx]
+                name = instrument_name(prog)
+                is_cursor = idx == self.sound_cursor_idx
+                is_active = prog == self.synth.program
+                pointer = "▶ " if is_cursor else "  "
+                badge = "  ● ACTIVE" if is_active else ""
+                row = f"{pointer}#{prog:03d}  {name}{badge}"
+                if is_cursor:
+                    lines.append(f"[bold reverse]{row:<48}[/]")
+                elif is_active:
+                    lines.append(f"[bold]{row}[/]")
+                else:
+                    lines.append(row)
+
+            filter_lbl = "All 128 GM" if self.show_all_gm else f"Favorites ({len(FAVORITE_PROGRAMS)})"
+            rev_lbl = "ON" if self.synth.reverb_on else "OFF"
+            cho_lbl = "ON" if self.synth.chorus_on else "OFF"
+            sf_count = len(self.synth.soundfonts)
+            sf_hint = f" ({sf_count} .sf2)" if sf_count > 1 else ""
+            header = (
+                f"[bold]SOUND ENGINE: {self.synth.backend_name}[/]  ·  "
+                f"{self.synth.soundfont_name}{sf_hint}\n"
+                f"Active: [bold]{self.synth.instrument_label}[/]   │   "
+                f"Reverb: {rev_lbl}   │   Chorus: {cho_lbl}   │   List: {filter_lbl}\n"
+                f"{'─' * 68}\n"
+            )
+            footer_hint = (
+                "\n[dim]↑/↓ or j/k: move   Enter: load & preview   "
+                "f: toggle 16/128   v: reverb   c: chorus   l: cycle .sf2[/]"
+            )
+            self.query_one("#sounds-panel", Static).update(header + "\n".join(lines) + footer_hint)
+
         # Persistent 88-key piano keyboard at bottom
         self.query_one("#piano-keyboard", PianoKeyboardWidget).update_state(
             pressed=dict(self.midi.pressed),
@@ -265,8 +346,8 @@ class PianoStudioApp(App[None]):
             )
         else:
             footer = (
-                "1-4 Views  │  p Play Keys  │  d Demo  │  m Audio  │  "
-                "g Companion  │  Shift+R Rec .mid  │  q Quit"
+                "1-5 Views  │  s Sound  │  p Play Keys  │  d Demo  │  "
+                "m Audio  │  g Arp  │  Shift+R Rec  │  q Quit"
             )
         self.query_one("#footer-bar", Static).update(footer)
 
@@ -309,6 +390,58 @@ class PianoStudioApp(App[None]):
     def action_mode(self, mode: str) -> None:
         self.active_mode = mode
         self.query_one("#mode-switcher", ContentSwitcher).current = mode
+        self._refresh_ui()
+
+    def action_cycle_sound(self) -> None:
+        prog = self.synth.cycle_favorite(1)
+        catalog = self._sound_catalog()
+        if prog in catalog:
+            self.sound_cursor_idx = catalog.index(prog)
+        self._refresh_ui()
+
+    def action_toggle_sounds_filter(self) -> None:
+        if self.active_mode != "sounds":
+            return
+        self.show_all_gm = not self.show_all_gm
+        catalog = self._sound_catalog()
+        if self.synth.program in catalog:
+            self.sound_cursor_idx = catalog.index(self.synth.program)
+        else:
+            self.sound_cursor_idx = 0
+        self._refresh_ui()
+
+    def action_sound_cursor(self, delta: int) -> None:
+        if self.active_mode != "sounds":
+            return
+        catalog = self._sound_catalog()
+        self.sound_cursor_idx = (self.sound_cursor_idx + delta) % len(catalog)
+        self._refresh_ui()
+
+    def action_select_sound(self) -> None:
+        if self.active_mode != "sounds":
+            return
+        catalog = self._sound_catalog()
+        prog = catalog[self.sound_cursor_idx]
+        self.synth.set_program(prog)
+        self.synth.play_preview((60, 64, 67, 71), duration=0.7)
+        self._refresh_ui()
+
+    def action_toggle_reverb(self) -> None:
+        if self.active_mode != "sounds":
+            return
+        self.synth.toggle_reverb()
+        self._refresh_ui()
+
+    def action_toggle_chorus(self) -> None:
+        if self.active_mode != "sounds":
+            return
+        self.synth.toggle_chorus()
+        self._refresh_ui()
+
+    def action_cycle_soundfont(self) -> None:
+        if self.active_mode != "sounds":
+            return
+        self.synth.cycle_soundfont()
         self._refresh_ui()
 
     def action_toggle_play_mode(self) -> None:
